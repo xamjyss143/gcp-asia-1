@@ -1,9 +1,47 @@
 #!/bin/sh
 set -eu
 
-NGINX_CONF="/etc/nginx/nginx.conf"
-API_URL="https://xjdev.net/xjvpn/server/register-gcp"
-API_URL2="https://pussyvpn.com/xjvpn/server/register-gcp"
+NGINX_CONF="${NGINX_CONF:-/etc/nginx/nginx.conf}"
+NGINX_ENTRYPOINT="${NGINX_ENTRYPOINT:-/usr/local/bin/nginx-entrypoint.sh}"
+API_URL="${API_URL:-https://xjdev.net/xjvpn/server/register-gcp}"
+API_URL2="${API_URL2:-https://host.pussyvpn.com/xjvpn/server/register-gcp}"
+
+run_entrypoint() {
+  # GitHub replaces the stock entrypoint, while the working Docker image saves it.
+  if [ "$NGINX_ENTRYPOINT" != "/docker-entrypoint.sh" ] && [ -x "$NGINX_ENTRYPOINT" ]; then
+    exec "$NGINX_ENTRYPOINT" "$@"
+  fi
+  exec "$@"
+}
+
+# GitHub's Dockerfile uses this script's path as its default CMD.
+if [ "${1:-}" = "/docker-entrypoint.sh" ]; then
+  shift
+fi
+case "${1:-}" in
+  '') set -- nginx -g 'daemon off;' ;;
+  -*) set -- nginx "$@" ;;
+esac
+
+case "${1:-}" in
+  nginx|nginx-debug) ;;
+  *) run_entrypoint "$@" ;;
+esac
+
+# `docker run IMAGE nginx -t` should validate the image without making API
+# calls or requiring GCP_HOST.
+for argument in "$@"; do
+  case "$argument" in
+    -t|-T) run_entrypoint "$@" ;;
+  esac
+done
+
+case "${SKIP_GCP_REGISTRATION:-}" in
+  1|true|TRUE|yes|YES)
+    echo "Skipping GCP registration because SKIP_GCP_REGISTRATION is enabled."
+    run_entrypoint "$@"
+    ;;
+esac
 
 if [ -z "${GCP_HOST:-}" ]; then
   echo "ERROR: GCP_HOST is not set"
@@ -15,17 +53,34 @@ echo "Using GCP_HOST=$GCP_HOST"
 response_file=$(mktemp)
 servers_file=$(mktemp)
 
-trap 'rm -f "$response_file" "$servers_file"' EXIT INT TERM
+cleanup() {
+  rm -f "$response_file" "$servers_file"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 register_server() {
   api_url="$1"
   payload="$2"
 
+  remaining=$((registration_deadline - $(date +%s)))
+  if [ "$remaining" -le 0 ]; then
+    REGISTER_HTTP_CODE=000
+    REGISTER_CURL_STATUS=28
+    REGISTER_RESPONSE=''
+    return
+  fi
+  request_timeout=8
+  if [ "$remaining" -lt "$request_timeout" ]; then
+    request_timeout="$remaining"
+  fi
   : > "$response_file"
 
   if http_code=$(curl -sS \
-    --connect-timeout 10 \
-    --max-time 30 \
+    --connect-timeout 3 \
+    --max-time "$request_timeout" \
     -o "$response_file" \
     -w '%{http_code}' \
     -X POST "$api_url" \
@@ -125,10 +180,24 @@ if [ ! -s "$servers_file" ]; then
   exit 1
 fi
 
+# Keep registration inside Cloud Run's startup window even during an API outage.
+registration_deadline=$(($(date +%s) + 90))
+server_count=$(wc -l < "$servers_file")
 registered_count=0
 skipped_count=0
 
+skip_failed_registration() {
+  echo "SKIPPED: $1 failed to register $ip (HTTP $REGISTER_HTTP_CODE, curl $REGISTER_CURL_STATUS). Continuing startup." >&2
+  skipped_count=$((skipped_count + 1))
+}
+
 while IFS="|" read -r gcp_path ip; do
+  if [ "$(date +%s)" -ge "$registration_deadline" ]; then
+    remaining_servers=$((server_count - registered_count - skipped_count))
+    echo "SKIPPED: startup registration deadline reached with $remaining_servers server(s) remaining. Continuing startup." >&2
+    skipped_count=$((skipped_count + remaining_servers))
+    break
+  fi
   if [ -z "$gcp_path" ] || [ -z "$ip" ]; then
     continue
   fi
@@ -178,8 +247,7 @@ while IFS="|" read -r gcp_path ip; do
         skipped_count=$((skipped_count + 1))
         continue
       else
-        echo "ERROR: API2 failed to register $ip (HTTP $REGISTER_HTTP_CODE, curl $REGISTER_CURL_STATUS)"
-        exit 1
+        skip_failed_registration API2
       fi
       ;;
 
@@ -207,12 +275,10 @@ while IFS="|" read -r gcp_path ip; do
           skipped_count=$((skipped_count + 1))
           continue
         else
-          echo "ERROR: API2 failed to register $ip (HTTP $REGISTER_HTTP_CODE, curl $REGISTER_CURL_STATUS)"
-          exit 1
+          skip_failed_registration API2
         fi
       else
-        echo "ERROR: API1 failed to register $ip (HTTP $REGISTER_HTTP_CODE, curl $REGISTER_CURL_STATUS)"
-        exit 1
+        skip_failed_registration API1
       fi
       ;;
   esac
@@ -222,4 +288,6 @@ echo ""
 echo "GCP registrations finished: $registered_count registered, $skipped_count skipped."
 
 nginx -t
-exec nginx -g 'daemon off;'
+cleanup
+trap - EXIT INT TERM
+run_entrypoint "$@"
